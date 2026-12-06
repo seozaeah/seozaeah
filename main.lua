@@ -1,6 +1,27 @@
 --[[
-  Studio Rhythm AutoPlay v4  --  Roblox (Luau), jalan di executor
+  Studio Rhythm AutoPlay v5  --  Roblox (Luau), jalan di executor
   Mode 2/3/4/5-Key (tombol X C V B N) terdeteksi otomatis, tingkat kesulitan ikut pilihan.
+
+  Yang baru di v5 (note pendek masih miss, long note rapat dengan note lain kelewat, tekan sendiri tanpa note):
+    - MISS NOTE PENDEK: humanizer dulu bisa menaruh tekan di +-90..117 ms (tier good/ok) dan sengaja miss. Itu
+      tebakan jendela hit, kalau jendela asli game lebih sempit hasilnya miss betulan. Sekarang simpangan dibatasi
+      Config.MaxOffsetMs (55) dan miss sengaja mati (Config.AllowMiss = false). Mau tes murni? Profile "Perfect".
+    - LONG NOTE PENDEK: syarat panjang tail dulu >= 1.2x tinggi head, jadi long note pendek dianggap tap dan
+      dilepas setelah 48 ms. Sekarang cukup 0.5x tinggi head, dan keputusan hold terus dicek sampai detik tekan
+      (dulu dikunci begitu head dekat garis, jadi head yang telat kebaca selalu jadi tap).
+    - LONG NOTE RAPAT: jarak ke note sesudah long note dihitung dari UJUNG long note (bukan dari awalnya), jadi
+      note setelahnya dikenali sebagai spam dan offsetnya dijepit. Long note dilepas lebih awal paling banyak
+      Config.HoldEarlyMaxMs (35) untuk memberi ruang tekan berikutnya; tidak lagi dipotong sembarangan.
+      Jeda lepas -> tekan dipendekkan (ReleaseGapMs 12 -> 6, tanpa tambahan 1 frame).
+    - TEKAN SENDIRI: (1) note yang jatuh di dalam jendela long note di lane yang sama (ujung/cap long note, objek
+      ganda) dibuang sebagai note palsu; (2) deteksi objek kembar lebih longgar (selisih Y setengah tinggi, pakai
+      posisi perkiraan); (3) note yang hilang dari UI saat masih jauh dari garis (lagu berhenti / pause / objek
+      dihapus) dibatalkan, tidak ditekan lagi dari posisi perkiraan; (4) filter tinggi note ikut dipelajari;
+      (5) pelepas-ulang tombol nyangkut baru jalan 90 ms setelah skrip melepas, supaya tidak salah deteksi dan
+      menunda tekan berikutnya satu frame.
+    - SCAN RINGAN: scan kandidat note dipecah per frame (maks ~2.5 ms/frame), jadi tidak ada hitch tiap 0.12 dtk.
+    - DUMP: ada log 24 tekan terakhir (lane, jenis, judge, offset, jarak, ukuran, nama objek) untuk mencari sumber
+      tekan sendiri kalau masih ada.
 
   Yang baru di v4 (perbaikan dari video: tiap lane cuma kena sekali lalu miss terus, tombol nyangkut):
     - PENYEBAB UTAMA: garis panduan lane (garis putih tipis, tinggi, DIAM, dari atas layar sampai tombol) dulu
@@ -62,6 +83,8 @@ local Config = {
     Custom = { perfect = 50, great = 30, good = 14, ok = 4, miss = 2 },
 
     PerfectJitterMs = 2.5,        -- simpangan timing untuk profile Perfect (ms)
+    MaxOffsetMs     = 55,         -- simpangan tekan dari waktu tepat tidak pernah lebih dari ini (jendela hit asli game belum pasti)
+    AllowMiss       = false,      -- true = profile boleh sengaja miss; false = tier "miss" dimatikan
 
     -- Note pendek / spam
     MaxTapsPerSec  = 0,           -- 0 = tanpa batas (profile Perfect selalu tanpa batas)
@@ -69,7 +92,7 @@ local Config = {
     StreamSpacingMs = 160,        -- jarak antar note di lane yang sama di bawah ini = spam
     TapHoldMs      = { 48, 8 },   -- lama tombol ditahan untuk note pendek: rata-rata, simpangan (ms)
     MinTapHoldMs   = 20,          -- batas bawah lama tahan
-    ReleaseGapMs   = 12,          -- jeda lepas -> tekan berikutnya di lane yang sama
+    ReleaseGapMs   = 6,           -- jeda lepas -> tekan berikutnya di lane yang sama
     LateGraceMs    = 90,          -- note yang telat terbaca masih ditekan kalau belum lewat segini
     MinFirstEtaMs  = 100,         -- objek yang pertama kali terlihat sudah dekat garis dianggap bayangan, diabaikan
 
@@ -83,6 +106,14 @@ local Config = {
     MaxEarlyPressMs = 50,         -- jadwal tekan tidak boleh digeser lebih awal dari ini oleh penyebaran spam
     ReactiveHold   = false,       -- cadangan: tap yang memunculkan beam turun di lane -> jadi hold (nyalakan kalau long note tidak terbaca sebelum ditekan)
     ReactiveProbeMs = 110,        -- tap tunggal ditahan segini lama untuk mengintip beam (hanya kalau jarak note lega)
+    HoldEarlyMaxMs = 35,          -- long note boleh dilepas paling awal segini sebelum ujung kalau note berikutnya di lane yang sama rapat
+    HoldMinTailFrac = 0.5,        -- panjang tail minimum (x tinggi head) supaya dianggap long note; kecil = long note pendek ikut terbaca
+    CapAfterMs     = 25,          -- note yang jatuh di dalam jendela long note sampai segini setelah ujungnya = ujung/objek ganda, dibuang
+
+    -- Note yang hilang dari UI
+    MaxUnseenMs    = 250,         -- note tidak terlihat selama ini...
+    VanishFarEtaMs = 350,         -- ...dan terakhir terlihat masih sejauh ini dari garis -> dibatalkan (bukan ditekan dari perkiraan)
+    HealAfterMs    = 90,          -- tombol "nyangkut" baru dilepas-ulang kalau masih terbaca turun segini lama setelah skrip melepas
 
     -- Deteksi
     ScanInterval   = 0.12,        -- detik, interval scan penuh kandidat note
@@ -161,7 +192,7 @@ function Human.pickJudge(now, difficulty)
         great   = base.great,
         good    = base.good * (1 + 1.5 * s),
         ok      = base.ok * (1 + 3 * s),
-        miss    = base.miss * (1 + 2 * s),
+        miss    = Config.AllowMiss and (base.miss * (1 + 2 * s)) or 0,
     }
     local total = 0
     for _, k in ipairs(TIERS) do total = total + w[k] end
@@ -197,6 +228,8 @@ function Human.sampleOffsetMs(judge)
     local late = rand(0, 1) < 0.5 + clamp(Human.bias / 40, -0.2, 0.2)
     local off = (late and mag or -mag) + Human.bias * 0.5
     if judge == "perfect" then off = clamp(off, -W.perfect * 0.95, W.perfect * 0.95) end
+    local cap = Config.MaxOffsetMs
+    if cap and cap > 0 then off = clamp(off, -cap, cap) end
     return off
 end
 
@@ -207,14 +240,16 @@ local Core = {
     speed = nil,      -- kecepatan jatuh note (px/detik): median dari note yang sudah terukur
     speedHist = {},
     noteW = nil,      -- lebar note yang sudah terbukti bergerak (untuk menyaring objek aneh)
+    noteH = nil,      -- tinggi note yang sudah terbukti bergerak
+    log = {},         -- 24 tekan terakhir (untuk Dump)
     dtAvg = 1 / 60,
     info = { holdMs = nil, spacingMs = nil, streams = 0 },
-    stats = { perfect = 0, great = 0, good = 0, ok = 0, miss = 0, taps = 0, holds = 0, skip = 0 },
+    stats = { perfect = 0, great = 0, good = 0, ok = 0, miss = 0, taps = 0, holds = 0, skip = 0, phantom = 0, vanished = 0 },
 }
 
 function Core.reset()
     Core.notes, Core.lanes, Core.history = {}, {}, {}
-    Core.speed, Core.speedHist, Core.noteW = nil, {}, nil
+    Core.speed, Core.speedHist, Core.noteW, Core.noteH = nil, {}, nil, nil
 end
 
 local function laneState(i)
@@ -362,29 +397,37 @@ function Core.plan(n, hy, lane, laneTails, now, difficulty)
         if vm >= math.max(40, (g or 0) * 0.5) and (not g or vm <= g * 3) then
             n.moving = true
             Core.noteW = Core.noteW and (Core.noteW * 0.9 + n.w * 0.1) or n.w
+            Core.noteH = Core.noteH and (Core.noteH * 0.9 + n.h * 0.1) or n.h
         else
             return
         end
     end
     -- 3) ukuran harus mirip note yang sudah terbukti (note boleh membesar saat muncul, jadi hanya ditunda)
     if Core.noteW and (n.w < Core.noteW * 0.45 or n.w > Core.noteW * 2.2) then return end
+    -- potongan beam long note pendek yang bentuknya kotak ikut terbaca "head": tingginya beda dari head asli
+    if Core.noteH and (n.h < Core.noteH * 0.5 or n.h > Core.noteH * 2.2) then return end
 
     local v = Core.pickSpeed(n, now, hy)
     if not v or v < 40 then return end
     local ey = n.y + v * (now - n.t)      -- perkiraan posisi sekarang (tetap jalan walau note sesaat tidak terbaca)
     local eta = (hy - ey) / v             -- detik sampai kena garis
     if eta > 6 then return end
+    if n.lastSeen >= now - 1e-6 then n.etaSeen = eta end   -- eta terakhir saat objeknya masih terlihat (untuk membatalkan note yang lenyap)
 
-    -- 4) long note: cari tail yang menempel di atas head. Diputuskan selagi head masih jauh dari garis,
-    -- supaya objek lain yang kebetulan lewat dekat garis tidak salah dikira tail.
-    if Config.HoldEnabled and not n.holdLocked then
-        if hy - ey > math.max(lane.w * 1.1, 60) then
+    -- 4) long note: cari tail yang menempel di atas head. Keputusan terus dicek sampai note ditekan (dulu dikunci
+    -- begitu head dekat garis, jadi head yang telat kebaca selalu jadi tap). Begitu dekat garis dan sudah terbukti hold,
+    -- panjangnya dikunci supaya objek lain yang lewat dekat garis tidak merusak ukuran. Tail yang dihitung harus
+    -- HIDUP (turun bersama head); garis panduan yang diam bukan ekor.
+    if Config.HoldEnabled and not n.done then
+        local near = (hy - ey) <= math.max(lane.w * 1.1, 60)
+        if not (n.isHold and near) then
+            local tolB = near and math.max(n.h * 0.6, 10) or math.max(n.h * 0.9, 12)
+            local minLen = math.max(n.h * Config.HoldMinTailFrac, 10)
             local best
             for _, t in ipairs(laneTails or {}) do
-                -- ekor sebelum ditekan ikut turun bersama head; yang diam (garis panduan) bukan ekor
                 if (not t.geoLast or now - t.geoLast < Config.TailMoveSec)
-                   and math.abs(t.bottom - ey) <= math.max(n.h * 0.9, 12)
-                   and t.top < ey - math.max(n.h * 1.2, 18)
+                   and math.abs(t.bottom - ey) <= tolB
+                   and t.top < ey - minLen
                    and t.w <= math.max(n.w * 1.15, 8) then
                     if not best or t.top < best.top then best = t end
                 end
@@ -395,8 +438,6 @@ function Core.plan(n, hy, lane, laneTails, now, difficulty)
                 -- ujung tail tidak ikut turun padahal head sudah turun = tail terpotong di atas layar, panjang asli belum kelihatan
                 if ey - n.tailRef.y > 30 and math.abs(best.top - n.tailRef.top) < 2 then n.tailClipped = true end
             end
-        else
-            n.holdLocked = true
         end
     end
 
@@ -446,15 +487,62 @@ function Core.schedule(now)
     local gMin = math.max(Config.MinLaneGapMs / 1000, Core.dtAvg * 1.9)
     local minSp, streams = nil, 0
 
-    -- 1) jarak + waktu keinginan (d) per note
-    for i, list in pairs(byLane) do
+    -- 1) buang note palsu, ukur jarak, hitung waktu keinginan (d) per note
+    local laneIdx = {}
+    for i in pairs(byLane) do laneIdx[#laneIdx + 1] = i end
+    for _, i in ipairs(laneIdx) do
+        local list = byLane[i]
         table.sort(list, function(a, b) return a.baseAt < b.baseAt end)
         local ls = Core.lanes[i]
+
+        -- Note yang jatuh DI DALAM jendela long note di lane yang sama tidak mungkin ditekan (tombol sedang turun):
+        -- itu ujung/cap long note atau objek ganda. Dibuang supaya tidak memotong hold atau menekan tombol sendiri.
+        local wins = {}
+        if ls and ls.down and ls.hold and ls.endKnown and ls.endTrue0 then
+            wins[#wins + 1] = { s = ls.downAt, e = ls.endTrue0 }
+        end
+        for _, n in ipairs(list) do
+            if n.isHold and n.endTrue then wins[#wins + 1] = { s = n.baseAt, e = n.endTrue, owner = n } end
+        end
+        if #wins > 0 then
+            local keep = {}
+            local capAfter = Config.CapAfterMs / 1000
+            for _, n in ipairs(list) do
+                local fake = false
+                for _, w in ipairs(wins) do
+                    if w.owner ~= n and n.baseAt > w.s - 0.025 and n.baseAt < w.e + capAfter then
+                        fake = true
+                        break
+                    end
+                end
+                if fake then
+                    n.skipped, n.phantom = true, true
+                    Core.stats.phantom = Core.stats.phantom + 1
+                else
+                    keep[#keep + 1] = n
+                end
+            end
+            list = keep
+            byLane[i] = keep
+        end
+
+        -- jarak antar note dihitung dari UJUNG long note (waktu lepas), bukan dari awalnya
+        local function endOf(m)
+            if m.isHold and m.endTrue then return m.endTrue end
+            return m.baseAt
+        end
         for k, n in ipairs(list) do
             local sp = math.huge
-            if list[k - 1] then sp = math.min(sp, n.baseAt - list[k - 1].baseAt) end
-            if list[k + 1] then sp = math.min(sp, list[k + 1].baseAt - n.baseAt) end
-            if k == 1 and ls and ls.lastBase then sp = math.min(sp, math.abs(n.baseAt - ls.lastBase)) end
+            if list[k - 1] then sp = math.min(sp, n.baseAt - endOf(list[k - 1])) end
+            if list[k + 1] then sp = math.min(sp, list[k + 1].baseAt - endOf(n)) end
+            if k == 1 and ls then
+                if ls.down and ls.hold and ls.endTrue then
+                    sp = math.min(sp, n.baseAt - ls.endTrue)
+                elseif ls.lastBase then
+                    sp = math.min(sp, math.abs(n.baseAt - ls.lastBase))
+                end
+            end
+            if sp < 0.01 then sp = 0.01 end
             n.spacing = sp
             n.stream = sp < Config.StreamSpacingMs / 1000
             if n.stream then streams = streams + 1 end
@@ -497,7 +585,7 @@ function Core.schedule(now)
         local lo = -math.huge
         if ls then
             lo = ls.lastDown + gMin
-            if ls.down then lo = math.max(lo, (ls.releaseAt or now) + Config.ReleaseGapMs / 1000 + Core.dtAvg) end
+            if ls.down then lo = math.max(lo, (ls.releaseAt or now) + Config.ReleaseGapMs / 1000) end
         end
         -- note yang sengaja miss (dan bukan spam / long note) tidak memakai lane
         local sched = {}
@@ -510,9 +598,9 @@ function Core.schedule(now)
             for k, n in ipairs(sched) do
                 local o = gMin
                 if n.isHold and n.endTrue then
-                    local full = (n.endTrue - n.baseAt) + Config.ReleaseGapMs / 1000 + Core.dtAvg
-                    -- hanya sisihkan waktu selama hold muat sebelum note berikutnya; kalau bentrok, hold dipotong
-                    -- saat dilepas (lihat pemotongan hold di Core.update) dan tekannya tetap tepat waktu
+                    -- hold boleh dilepas HoldEarlyMaxMs lebih awal supaya note berikutnya di lane ini tidak telat
+                    local full = (n.endTrue - n.baseAt) - Config.HoldEarlyMaxMs / 1000 + Config.ReleaseGapMs / 1000
+                    -- hanya sisihkan waktu selama hold muat sebelum note berikutnya; kalau bentrok, tekannya tetap tepat waktu
                     if sched[k + 1] and sched[k + 1].d2 - n.d2 < full then full = gMin end
                     o = math.max(gMin, full)
                 end
@@ -553,13 +641,16 @@ local function nextFire(lane, n)
     return best
 end
 
--- jadwal tekan paling awal di lane ini setelah waktu t (untuk memotong hold yang bentrok dengan note berikutnya)
+-- waktu keinginan (sebelum dorongan jeda lane) note berikutnya di lane ini setelah waktu t; dipakai untuk
+-- melepas hold sedikit lebih awal kalau ada note rapat sesudahnya. Pakai d2, bukan fireAt, supaya tidak berputar
+-- (fireAt sendiri bergantung pada waktu lepas hold).
 local function nextFireLane(lane, t)
     local best
     for _, m in pairs(Core.notes) do
-        if m.lane == lane and not m.done and not m.skipped and m.fireAt
-           and not (m.willMiss and not m.isHold and not m.stream) and m.fireAt > t + 0.02 then
-            if not best or m.fireAt < best then best = m.fireAt end
+        local ft = m.d2 or m.fireAt
+        if m.lane == lane and not m.done and not m.skipped and ft
+           and not (m.willMiss and not m.isHold and not m.stream) and ft > t + 0.02 then
+            if not best or ft < best then best = ft end
         end
     end
     return best
@@ -598,8 +689,14 @@ function Core.trackHold(ls, hy, lane, laneTails, now)
             local e2 = now + (hy - top) / v          -- ujung tail terpotong di atas layar pun tetap jadi "belum habis"
             if ls.endKnown then
                 -- panjang sudah terukur sebelum ditekan: pembacaan sekarang hanya boleh menggeser sedikit,
-                -- dan ujung yang diam tidak dipercaya sama sekali
-                if topStatic then e2 = ls.endTrue0 else e2 = clamp(e2, ls.endTrue0 - 0.4, ls.endTrue0 + 0.3) end
+                -- dan ujung yang diam tidak dipercaya sama sekali. Menjelang ujung pembacaan tidak dipercaya lagi: begitu
+                -- beam hold ini habis, beam note berikutnya di lane yang sama (rapat) mendekati garis dan dibaca sebagai
+                -- lanjutan hold ini, sehingga hold ditahan terlalu lama dan note berikutnya miss (bug v4: long note rapat).
+                if topStatic or now >= ls.endTrue0 - 0.03 then
+                    e2 = ls.endTrue0
+                else
+                    e2 = clamp(e2, ls.endTrue0 - 0.4, ls.endTrue0 + 0.08)
+                end
             end
             ls.endTrue = e2
             -- ujung tail kelihatan turun = sisa panjang pasti, batas keras ikut mengecil
@@ -619,7 +716,9 @@ function Core.trackHold(ls, hy, lane, laneTails, now)
             ls.endTrue = math.min(ls.endTrue, now)
         end
     end
-    ls.releaseAt = ls.endTrue + Config.HoldReleaseMs / 1000
+    -- tahan minimal sepanjang tap biasa, supaya long note yang sangat pendek tidak terlepas dalam 1 frame
+    ls.releaseAt = math.max(ls.endTrue + Config.HoldReleaseMs / 1000,
+        ls.downAt + math.max(Config.MinTapHoldMs / 1000, Core.dtAvg * 0.8))
 end
 
 -- Tap yang baru ditekan: kalau dalam waktu singkat muncul beam baru (tinggi, tipis, lahir sesudah tekan) di lane ini,
@@ -662,6 +761,14 @@ local function pressNote(ev, n, now)
     ls.lastBase = n.baseAt
     Core.history[#Core.history + 1] = now
     Core.stats.taps = Core.stats.taps + 1
+    local lg = Core.log
+    lg[#lg + 1] = {
+        t = now, lane = n.lane, kind = n.isHold and "hold" or (n.stream and "spam" or "tap"),
+        judge = n.judge, off = n.off, sp = n.spacing, w = n.w, h = n.h, name = n.name,
+        seen = now - n.t0, late = now - (n.fireAt or now),
+        len = (n.isHold and n.endTrue) and (n.endTrue - n.baseAt) or nil,
+    }
+    while #lg > 24 do table.remove(lg, 1) end
     if n.isHold then
         ls.hold, ls.clipped = n, n.tailClipped and true or false
         ls.chainSeen, ls.lostSince, ls.topHist = false, nil, {}
@@ -669,7 +776,8 @@ local function pressNote(ev, n, now)
         ls.endTrue = n.endTrue or (now + 0.5)
         -- batas keras: panjang terukur -> ujung + slack; belum diketahui -> HoldMaxSec
         ls.hardEnd = n.endTrue and (n.endTrue + Config.HoldSlackMs / 1000) or (now + Config.HoldMaxSec)
-        ls.releaseAt = ls.endTrue + Config.HoldReleaseMs / 1000
+        ls.releaseAt = math.max(ls.endTrue + Config.HoldReleaseMs / 1000,
+            now + math.max(Config.MinTapHoldMs / 1000, Core.dtAvg * 0.8))
         Core.stats.holds = Core.stats.holds + 1
         if n.endTrue then Core.info.holdMs = math.floor((n.endTrue - n.baseAt) * 1000 + 0.5) end
     else
@@ -721,18 +829,22 @@ function Core.update(obs, tails, hitY, lanes, now, dt, difficulty)
             end
             local fresh = false
             if not n then
-                local dup = false                                    -- dua GuiObject untuk satu note
+                -- dua GuiObject untuk satu note (bayangan, glow, ikon di dalam): dua objek di lane yang sama yang
+                -- saling menumpuk (selisih Y < setengah tinggi) bukan dua note, karena dua note tidak bisa di posisi yang sama
+                local dup = false
                 for _, m in pairs(notes) do
-                    if m.lane == o.lane and now - m.lastSeen < 0.15
-                       and math.abs(m.y - o.y) < math.max(2.5, o.h * 0.15) then
-                        dup = true
-                        break
+                    if m.lane == o.lane and now - m.lastSeen < 0.15 then
+                        local my = m.y + (Core.speed or 0) * (now - m.t)
+                        if math.abs(my - o.y) < math.max(4, math.min(o.h, m.h) * 0.5) then
+                            dup = true
+                            break
+                        end
                     end
                 end
                 if not dup then
                     n = {
                         lane = o.lane, y = o.y, t = now, t0 = now, samples = 0,
-                        ts = { now }, ys = { o.y },
+                        ts = { now }, ys = { o.y }, name = o.name,
                         h = o.h, w = o.w, lastSeen = now, spread = rand(0.002, 0.009),
                     }
                     notes[o.key] = n
@@ -762,8 +874,14 @@ function Core.update(obs, tails, hitY, lanes, now, dt, difficulty)
 
     -- 2) bersih-bersih + rencana (note yang sesaat hilang tetap direncanakan dari posisi perkiraan)
     for k, n in pairs(notes) do
-        if not seen[k] and now - n.lastSeen > 0.25
-           and (n.done or n.skipped or not n.rawAt or now > n.rawAt + 0.2) then
+        local unseen = (not seen[k]) and (now - n.lastSeen) or 0
+        if unseen > 0.25 and (n.done or n.skipped or not n.rawAt or now > n.rawAt + 0.2) then
+            notes[k] = nil
+        elseif unseen > Config.MaxUnseenMs / 1000 and not n.done and not n.skipped
+               and (n.etaSeen or 0) > Config.VanishFarEtaMs / 1000 then
+            -- hilang dari UI saat masih jauh dari garis (lagu berhenti / pause / objek dihapus game): bukan note yang
+            -- akan lewat garis, jadi jangan ditekan dari posisi perkiraan
+            Core.stats.vanished = Core.stats.vanished + 1
             notes[k] = nil
         elseif not n.done and not n.skipped then
             local hy, ln = hitY[n.lane], lanes[n.lane]
@@ -776,12 +894,14 @@ function Core.update(obs, tails, hitY, lanes, now, dt, difficulty)
         if ls.down then
             if ls.hold then
                 Core.trackHold(ls, hitY[i], lanes[i], tailsBy[i], now)
-                -- bentrok dengan note berikutnya di lane ini: hold dipotong, bukan menahan note berikutnya
+                -- note berikutnya di lane ini rapat: hold dilepas sedikit lebih awal supaya tekan berikutnya tidak telat,
+                -- tapi paling awal HoldEarlyMaxMs sebelum ujung (jangan sampai long note putus gara-gara note lain)
                 local nx = nextFireLane(i, ls.downAt)
                 if nx then
                     local cut = nx - Config.ReleaseGapMs / 1000 - Core.dtAvg * 0.5
                     if cut < ls.releaseAt then
-                        ls.releaseAt = math.max(cut, ls.downAt + math.max(0.02, Core.dtAvg * 0.8))
+                        local floorT = ls.endTrue - Config.HoldEarlyMaxMs / 1000
+                        ls.releaseAt = math.max(cut, floorT, ls.downAt + math.max(0.02, Core.dtAvg * 0.8))
                     end
                 end
             elseif ls.probeUntil and now <= ls.probeUntil + 0.03 then
@@ -790,6 +910,7 @@ function Core.update(obs, tails, hitY, lanes, now, dt, difficulty)
             if now + lead >= ls.releaseAt or (ls.hardEnd and now >= ls.hardEnd)
                or now - ls.downAt > Config.HoldMaxSec then
                 ev[#ev + 1] = { type = "up", lane = i }
+                if ls.hold and ls.endTrue then ls.lastBase = ls.endTrue end   -- jarak note berikutnya dihitung dari ujung long note
                 ls.down, ls.hold, ls.upAt = false, nil, now
             end
         end
@@ -860,7 +981,7 @@ local State = {
     lanes = {}, laneSig = "", maxW = 0,
     heads = {}, tails = {}, candSet = {},
     difficulty = "Medium", diffSrc = "default",
-    pressed = {}, pressedAt = {}, note = nil, minimized = Config.StartMinimized,
+    pressed = {}, pressedAt = {}, releasedAt = {}, note = nil, minimized = Config.StartMinimized,
     tailInfo = setmetatable({}, { __mode = "k" }),   -- lahir & perubahan bentuk terakhir tiap objek tail
     healed = 0, decor = 0,
 }
@@ -949,6 +1070,7 @@ local function sendUp(l)
     end)
     State.pressed[l.index] = nil
     State.pressedAt[l.index] = nil
+    State.releasedAt[l.index] = os.clock()
 end
 
 local function releaseAll()
@@ -1050,7 +1172,7 @@ local function classify(inst, lanes)
             if tr >= 0.98 and not hasStroke(inst) then return nil end
             local kind
             if sx >= 6 and math.abs(sx / sy - 1) < 0.45 then kind = "head"
-            elseif sy >= 14 and sy >= sx * 1.6 then kind = "tail" end
+            elseif sy >= 10 and sy >= sx * 1.6 then kind = "tail" end
             if not kind or isLanePart(inst) then return nil end
             return kind, i
         end
@@ -1093,8 +1215,15 @@ local function refreshLaneCands()
     local lanes = State.lanes
     if #lanes == 0 then State.heads, State.tails, State.candSet = {}, {}, {}; return end
     local heads, tails, set = {}, {}, {}
-    for inst in pairs(guiSet) do
-        if inst.Visible then
+    -- scan dipecah per frame (maks ~2.5 ms): scan penuh ribuan GuiObject sekaligus bikin hitch tiap 0.12 dtk
+    -- yang menggeser waktu tekan. Daftar disalin dulu karena guiSet bisa berubah saat thread ini menunggu frame.
+    local snap = {}
+    for inst in pairs(guiSet) do snap[#snap + 1] = inst end
+    local sig = State.laneSig
+    local t0 = os.clock()
+    for idx = 1, #snap do
+        local inst = snap[idx]
+        if inst.Parent and inst.Visible then
             local kind, lane = classify(inst, lanes)
             if kind and shown(inst) then
                 set[inst] = true
@@ -1102,7 +1231,13 @@ local function refreshLaneCands()
                 else tails[#tails + 1] = { inst = inst, lane = lane } end
             end
         end
+        if idx % 40 == 0 and os.clock() - t0 > 0.0025 then
+            task.wait()
+            t0 = os.clock()
+            if State.dead or State.laneSig ~= sig then return end   -- mode berganti / skrip dimatikan: buang hasil
+        end
     end
+    if State.laneSig ~= sig then return end
     -- kalau ada induk-anak yang sama-sama lolos jadi head, ambil yang paling dalam saja
     local drop = {}
     for _, c in ipairs(heads) do
@@ -1187,7 +1322,20 @@ local function dump()
         end
     end
     P("== stat ==", "tap", Core.stats.taps, "hold", Core.stats.holds, "skip", Core.stats.skip,
-      "probed", Core.info.probed or 0, "lepas-ulang", State.healed, "diam", State.decor)
+      "probed", Core.info.probed or 0, "lepas-ulang", State.healed, "diam", State.decor,
+      "palsu", Core.stats.phantom, "hilang", Core.stats.vanished)
+    P("== config ==", "profile", Config.Profile, "maxOffsetMs", Config.MaxOffsetMs, "allowMiss", Config.AllowMiss,
+      "holdMinTailFrac", Config.HoldMinTailFrac, "holdEarlyMaxMs", Config.HoldEarlyMaxMs,
+      "noteW", Core.noteW and math.floor(Core.noteW) or "?", "noteH", Core.noteH and math.floor(Core.noteH) or "?")
+    P("== 24 tekan terakhir (t-lalu, lane, jenis, judge, offset ms, jarak ms, ukuran, dilihat dtk, telat ms, panjang hold ms, nama) ==")
+    local lnow = os.clock()
+    for _, e in ipairs(Core.log) do
+        P(string.format("-%.2fs", lnow - e.t), "lane", e.lane, e.kind, e.judge or "-",
+          e.off and string.format("%+.0f", e.off) or "-",
+          (e.sp and e.sp < math.huge) and math.floor(e.sp * 1000 + 0.5) or "-",
+          math.floor(e.w) .. "x" .. math.floor(e.h), string.format("%.2f", e.seen), string.format("%+.0f", e.late * 1000),
+          e.len and math.floor(e.len * 1000 + 0.5) or "-", tostring(e.name))
+    end
     local snap = {}
     for g in pairs(guiSet) do
         if g.Parent then snap[g] = g.AbsolutePosition.Y end
@@ -1368,11 +1516,12 @@ local function buildPanel()
                 end
                 local downStr = #dn > 0 and table.concat(dn, "") or "-"
                 status.Text = string.format(
-                    "lane: %s | diff: %s (%s)\nnps %.1f  fokus %.2f  tap %d  hold %d\nP%d G%d g%d ok%d miss%d skip%d\nv %s px/s  jarak %s  hold %s\nhead %d  tail %d  spam %d  diam %d\nturun: %s  lepas-ulang %d%s",
+                    "lane: %s | diff: %s (%s)\nnps %.1f  fokus %.2f  tap %d  hold %d\nP%d G%d g%d ok%d miss%d skip%d\nv %s px/s  jarak %s  hold %s\nhead %d  tail %d  spam %d  diam %d\nturun: %s  ulang %d  palsu %d  hilang %d%s",
                     keys, State.difficulty, State.diffSrc, Human.density(os.clock()), Human.focus, st.taps, st.holds,
                     st.perfect, st.great, st.good, st.ok, st.miss, st.skip,
                     speedStr, gapStr, holdStr,
                     #State.heads, #State.tails, Core.info.streams, State.decor, downStr, State.healed,
+                    st.phantom, st.vanished,
                     State.note and ("\n" .. State.note) or "")
             end
             task.wait(0.3)
@@ -1403,7 +1552,7 @@ local function stepFrame(dt)
             local cy = p.Y + s.Y * 0.5
             local l = lanes[c.lane]
             if l and cy > hitY[c.lane] - 1600 and cy < hitY[c.lane] + l.w * 1.5 then
-                obs[#obs + 1] = { key = inst, lane = c.lane, y = cy, h = s.Y, w = s.X }
+                obs[#obs + 1] = { key = inst, lane = c.lane, y = cy, h = s.Y, w = s.X, name = inst.Name }
             end
         end
     end
@@ -1439,7 +1588,9 @@ local function stepFrame(dt)
     -- dan jangan menekan lane itu di frame yang sama
     if Config.InputMode == "key" then
         for i, l in ipairs(lanes) do
-            if not State.pressed[i] then
+            -- IsKeyDown baru berubah beberapa frame setelah SendKeyEvent: tunggu HealAfterMs sebelum menganggap nyangkut,
+            -- kalau tidak tombol yang baru dilepas dibaca "nyangkut" dan tekan berikutnya di lane itu tertunda 1 frame
+            if not State.pressed[i] and now - (State.releasedAt[i] or -10) > Config.HealAfterMs / 1000 then
                 local ok, down = pcall(UserInputService.IsKeyDown, UserInputService, l.keyCode)
                 if ok and down then
                     pcall(function() VIM:SendKeyEvent(false, l.keyCode, false, game) end)
@@ -1506,4 +1657,4 @@ genv.__NYX_AUTOPLAY = function()
 end
 
 buildPanel()
-print("[NyxAP] v4 siap. Lane, difficulty, note & long note dibaca otomatis; tekan Dump kalau ada yang tidak terdeteksi.")
+print("[NyxAP] v5 siap. Lane, difficulty, note & long note dibaca otomatis; tekan Dump kalau ada yang tidak terdeteksi.")
